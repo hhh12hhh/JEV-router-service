@@ -1,0 +1,104 @@
+services:
+  jev27-vllm:
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.31.0}
+    container_name: jev27-vllm
+    restart: unless-stopped
+    # serve_decide.py is shipped inside the model repository and adds POST /v1/decide.
+    entrypoint: ["python3", "/models/JEV-27B/serve_decide.py"]
+    command:
+      - --model
+      - /models/JEV-27B
+      - --served-model-name
+      - ${VLLM_MODEL:-autotrust/JEV-27B}
+      - --enable-lora
+      - --max-lora-rank
+      - "32"
+      - --lora-modules
+      - jev-decision=/models/JEV-27B/adapter_vllm
+      - --logprobs-mode
+      - processed_logprobs
+      - --max-model-len
+      - ${VLLM_MAX_MODEL_LEN:-32768}
+      - --gpu-memory-utilization
+      - ${VLLM_GPU_MEMORY_UTILIZATION:-0.90}
+      - --tensor-parallel-size
+      - ${VLLM_TENSOR_PARALLEL_SIZE:-1}
+      - --enable-prefix-caching
+      - --mamba-cache-mode
+      - align
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      HF_HOME: /models/huggingface
+      VLLM_LOGGING_LEVEL: ${VLLM_LOGGING_LEVEL:-INFO}
+      # For tensor-parallel-size > 1, set CUDA_VISIBLE_DEVICES=0,1 in .env.
+      CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-0}
+    volumes:
+      - ${JEV27_MODEL_DIR:-./models/JEV-27B}:/models/JEV-27B:ro
+      - jev27-hf-cache:/models/huggingface
+    shm_size: "16gb"
+    ipc: host
+    ports:
+      # Keep the raw vLLM API on loopback; the router talks to it over the compose network.
+      - "127.0.0.1:${VLLM_PORT:-8000}:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      # Loading 54 GB of weights plus CUDA graphs and the LoRA adapter takes 3-8 minutes.
+      start_period: 600s
+      retries: 20
+
+  jev27-router:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jev27-router-service:1.0.0
+    container_name: jev27-router
+    restart: unless-stopped
+    depends_on:
+      jev27-vllm:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8100}:${PORT:-8100}"
+    environment:
+      PORT: ${PORT:-8100}
+      SERVICE_API_KEY: ${SERVICE_API_KEY:-}
+      POLICY_PATH: ${POLICY_PATH:-/app/config/policy.yaml}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MAX_STATE_CHARS: ${MAX_STATE_CHARS:-4000}
+      ENABLE_RULE_CHECKS: ${ENABLE_RULE_CHECKS:-true}
+      VLLM_BASE_URL: ${VLLM_BASE_URL:-http://jev27-vllm:8000}
+      VLLM_MODEL: ${VLLM_MODEL:-autotrust/JEV-27B}
+      VLLM_TIMEOUT_SECONDS: ${VLLM_TIMEOUT_SECONDS:-60}
+      VLLM_STARTUP_TIMEOUT_SECONDS: ${VLLM_STARTUP_TIMEOUT_SECONDS:-900}
+      VLLM_MAX_WORKERS: ${VLLM_MAX_WORKERS:-8}
+      JEV_API_URL: ${JEV_API_URL:-https://api.typesafe.ai/v1/systemone}
+      JEV_API_KEY: ${JEV_API_KEY:-}
+      JEV_MODEL: ${JEV_MODEL:-jev-latest}
+      JEV_TIMEOUT_SECONDS: ${JEV_TIMEOUT_SECONDS:-30}
+    volumes:
+      - ./config:/app/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  jev27-hf-cache:
