@@ -22,7 +22,9 @@ USER 10001:10001
 
 EXPOSE 8100
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+# When ENABLE_LOCAL_MODEL=true the router waits for JEV-27B to load before it
+# starts listening, which can take up to VLLM_STARTUP_TIMEOUT_SECONDS (900s).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=1200s --retries=3 \
   CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8100') + '/health/ready', timeout=4)" || exit 1
 
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8100} --workers 1"]

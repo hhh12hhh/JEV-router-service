@@ -15,6 +15,7 @@ from .engine import (
     JevConfigurationError,
     JevDecisionEngine,
     JevInferenceError,
+    LocalModelDisabledError,
     VLLMDecisionEngine,
     VLLMInferenceError,
 )
@@ -34,13 +35,15 @@ def create_app(
     settings = settings or Settings.from_env()
     settings.validate()
     policy = policy or load_policy(settings.policy_path)
-    engine = engine or VLLMDecisionEngine(settings)
+    if engine is None and settings.enable_local_model:
+        engine = VLLMDecisionEngine(settings)
     jev_engine = JevDecisionEngine(settings)
     service = DecisionService(
         engine,
         policy,
         settings.enable_rule_checks,
         jev_engine=jev_engine,
+        default_backend=settings.default_backend,
     )
 
     logging.basicConfig(
@@ -50,15 +53,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        logger.info(
-            "waiting for vLLM model=%s url=%s",
-            settings.vllm_model,
-            settings.vllm_base_url,
-        )
-        engine.load()
-        logger.info("vLLM backend ready")
+        if engine is not None:
+            logger.info(
+                "waiting for vLLM model=%s url=%s",
+                settings.vllm_model,
+                settings.vllm_base_url,
+            )
+            engine.load()
+            logger.info("vLLM backend ready")
+        else:
+            logger.info(
+                "local model disabled (ENABLE_LOCAL_MODEL=false); using remote Jev at %s",
+                settings.jev_api_url,
+            )
         yield
-        engine.close()
+        if engine is not None:
+            engine.close()
 
     app = FastAPI(
         title="JEV Router and Safety Service",
@@ -66,7 +76,8 @@ def create_app(
         description=(
             "Returns calibrated decision probabilities from autotrust/JEV-27B "
             "served by vLLM, or from TypeSafe Jev. It never uses the System 2 "
-            "generation path and never applies a decision threshold."
+            "generation path and never applies a decision threshold. Set "
+            "ENABLE_LOCAL_MODEL=false to use only the remote Jev API."
         ),
         lifespan=lifespan,
     )
@@ -94,6 +105,8 @@ def create_app(
             return HTTPException(status_code=400, detail=str(exc))
         if isinstance(exc, JevConfigurationError):
             return HTTPException(status_code=503, detail=str(exc))
+        if isinstance(exc, LocalModelDisabledError):
+            return HTTPException(status_code=503, detail=str(exc))
         if isinstance(exc, EngineNotReadyError):
             return HTTPException(status_code=503, detail="model is not ready")
         if isinstance(exc, (VLLMInferenceError, JevInferenceError)):
@@ -114,12 +127,29 @@ def create_app(
 
     @app.get("/health/ready", tags=["health"])
     def ready() -> dict[str, object]:
-        if not engine.ready:
+        if not settings.enable_local_model:
+            if settings.jev_api_key is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="JEV_API_KEY is required when ENABLE_LOCAL_MODEL=false",
+                )
+            return {
+                "status": "ready",
+                "backend": "jev",
+                "model": settings.jev_model,
+                "jev": settings.jev_api_url,
+                "local_model_enabled": False,
+                "loaded_checkpoints": [],
+                "policy_version": policy.version,
+            }
+        if engine is None or not engine.ready:
             raise HTTPException(status_code=503, detail="model is not ready")
         return {
             "status": "ready",
+            "backend": "local",
             "model": settings.vllm_model,
             "vllm": settings.vllm_base_url,
+            "local_model_enabled": True,
             "loaded_checkpoints": engine.loaded_checkpoints,
             "policy_version": policy.version,
         }
@@ -144,15 +174,16 @@ def create_app(
     def route(payload: DecisionRequest) -> AnswersResponse:
         validate_size(payload)
         rid = request_id(payload)
+        backend = service.resolve_backend(payload.backend)
         try:
-            raw = service.route(payload.state, payload.backend)
+            raw = service.route(payload.state, backend)
         except Exception as exc:
             raise inference_error(exc) from exc
-        logger.info("request_id=%s endpoint=route backend=%s", rid, payload.backend)
+        logger.info("request_id=%s endpoint=route backend=%s", rid, backend)
         return AnswersResponse(
             request_id=rid,
             policy_version=policy.version,
-            checkpoint=response_checkpoint(payload.backend, raw),
+            checkpoint=response_checkpoint(backend, raw),
             answers=answers(raw),
         )
 
@@ -160,21 +191,22 @@ def create_app(
     def safety_check(payload: DecisionRequest) -> DecisionResponse:
         validate_size(payload)
         rid = request_id(payload)
+        backend = service.resolve_backend(payload.backend)
         try:
-            raw = service.safety(payload.state, payload.backend)
+            raw = service.safety(payload.state, backend)
         except Exception as exc:
             raise inference_error(exc) from exc
         matches = service.rule_matches(payload.state)
         logger.info(
             "request_id=%s endpoint=safety backend=%s rule_matches=%d",
             rid,
-            payload.backend,
+            backend,
             len(matches),
         )
         return DecisionResponse(
             request_id=rid,
             policy_version=policy.version,
-            checkpoint=response_checkpoint(payload.backend, raw),
+            checkpoint=response_checkpoint(backend, raw),
             answers=answers(raw),
             rule_matches=[match.as_dict() for match in matches],
         )
@@ -183,21 +215,22 @@ def create_app(
     def decision(payload: DecisionRequest) -> DecisionResponse:
         validate_size(payload)
         rid = request_id(payload)
+        backend = service.resolve_backend(payload.backend)
         try:
-            raw = service.decide(payload.state, payload.backend)
+            raw = service.decide(payload.state, backend)
         except Exception as exc:
             raise inference_error(exc) from exc
         matches = service.rule_matches(payload.state)
         logger.info(
             "request_id=%s endpoint=decision backend=%s rule_matches=%d",
             rid,
-            payload.backend,
+            backend,
             len(matches),
         )
         return DecisionResponse(
             request_id=rid,
             policy_version=policy.version,
-            checkpoint=response_checkpoint(payload.backend, raw),
+            checkpoint=response_checkpoint(backend, raw),
             answers=answers(raw),
             rule_matches=[match.as_dict() for match in matches],
         )

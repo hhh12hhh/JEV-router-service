@@ -12,7 +12,13 @@ class DecisionRequest(BaseModel):
     """The caller submits the state verbatim; questions come from policy.yaml."""
 
     request_id: str | None = Field(default=None, max_length=128)
-    backend: Backend = DEFAULT_BACKEND
+    backend: Backend | None = Field(
+        default=None,
+        description=(
+            "local uses the local JEV-27B; jev uses the remote API. "
+            "Defaults to local when it is enabled, otherwise jev."
+        ),
+    )
     state: dict[str, Any] = Field(min_length=1)
 
 

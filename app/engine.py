@@ -15,6 +15,10 @@ class EngineNotReadyError(RuntimeError):
     pass
 
 
+class LocalModelDisabledError(RuntimeError):
+    """Raised when backend=local is requested while the local model is disabled."""
+
+
 class JevConfigurationError(RuntimeError):
     """Server-side misconfiguration, mapped to 503 rather than a client error."""
 

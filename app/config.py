@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -31,6 +32,7 @@ class Settings:
     jev_timeout_seconds: float
     max_state_chars: int
     enable_rule_checks: bool
+    enable_local_model: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -58,21 +60,27 @@ class Settings:
             jev_timeout_seconds=float(os.getenv("JEV_TIMEOUT_SECONDS", "30")),
             max_state_chars=int(os.getenv("MAX_STATE_CHARS", "4000")),
             enable_rule_checks=_env_bool("ENABLE_RULE_CHECKS", True),
+            enable_local_model=_env_bool("ENABLE_LOCAL_MODEL", True),
         )
+
+    @property
+    def default_backend(self) -> Literal["local", "jev"]:
+        return "local" if self.enable_local_model else "jev"
 
     def validate(self) -> None:
         if self.port < 1 or self.port > 65535:
             raise ValueError("PORT must be between 1 and 65535")
-        if not self.vllm_base_url.startswith(("http://", "https://")):
-            raise ValueError("VLLM_BASE_URL must be an HTTP or HTTPS URL")
-        if not self.vllm_model:
-            raise ValueError("VLLM_MODEL must not be empty")
-        if self.vllm_timeout_seconds <= 0:
-            raise ValueError("VLLM_TIMEOUT_SECONDS must be positive")
-        if self.vllm_startup_timeout_seconds <= 0:
-            raise ValueError("VLLM_STARTUP_TIMEOUT_SECONDS must be positive")
-        if self.vllm_max_workers < 1:
-            raise ValueError("VLLM_MAX_WORKERS must be at least 1")
+        if self.enable_local_model:
+            if not self.vllm_base_url.startswith(("http://", "https://")):
+                raise ValueError("VLLM_BASE_URL must be an HTTP or HTTPS URL")
+            if not self.vllm_model:
+                raise ValueError("VLLM_MODEL must not be empty")
+            if self.vllm_timeout_seconds <= 0:
+                raise ValueError("VLLM_TIMEOUT_SECONDS must be positive")
+            if self.vllm_startup_timeout_seconds <= 0:
+                raise ValueError("VLLM_STARTUP_TIMEOUT_SECONDS must be positive")
+            if self.vllm_max_workers < 1:
+                raise ValueError("VLLM_MAX_WORKERS must be at least 1")
         if not self.jev_api_url.startswith(("http://", "https://")):
             raise ValueError("JEV_API_URL must be an HTTP or HTTPS URL")
         if not self.jev_model:

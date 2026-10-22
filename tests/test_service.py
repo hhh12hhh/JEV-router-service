@@ -17,6 +17,7 @@ from app.engine import (
     JevConfigurationError,
     JevDecisionEngine,
     JevInferenceError,
+    LocalModelDisabledError,
     VLLMDecisionEngine,
     VLLMInferenceError,
 )
@@ -97,6 +98,7 @@ def make_settings(**overrides):
         "jev_timeout_seconds": 30.0,
         "max_state_chars": 4000,
         "enable_rule_checks": True,
+        "enable_local_model": True,
     }
     values.update(overrides)
     return Settings(**values)
@@ -114,8 +116,13 @@ def decode(request):
 
 
 class DecisionRequestTests(unittest.TestCase):
-    def test_backend_defaults_to_local(self):
-        self.assertEqual("local", DecisionRequest(state={"request": "测试"}).backend)
+    def test_backend_is_optional(self):
+        self.assertIsNone(DecisionRequest(state={"request": "测试"}).backend)
+
+    def test_local_backend_is_accepted(self):
+        self.assertEqual(
+            "local", DecisionRequest(backend="local", state={"request": "测试"}).backend
+        )
 
     def test_jev_backend_is_accepted(self):
         self.assertEqual("jev", DecisionRequest(backend="jev", state={"request": "测试"}).backend)
@@ -126,7 +133,9 @@ class DecisionRequestTests(unittest.TestCase):
 
 
 class AppTests(unittest.TestCase):
-    def make_client(self, **overrides):
+    _UNSET = object()
+
+    def make_client(self, engine=_UNSET, **overrides):
         os.environ.setdefault("POLICY_PATH", str(POLICY_PATH))
         from app.main import create_app
 
@@ -134,7 +143,7 @@ class AppTests(unittest.TestCase):
         app = create_app(
             settings=settings,
             policy=load_policy(POLICY_PATH),
-            engine=FakeReadyEngine(),
+            engine=FakeReadyEngine() if engine is self._UNSET else engine,
         )
         return TestClient(app)
 
@@ -147,6 +156,28 @@ class AppTests(unittest.TestCase):
         self.assertEqual("ready", body["status"])
         self.assertEqual("autotrust/JEV-27B", body["model"])
         self.assertEqual(["autotrust/JEV-27B"], body["loaded_checkpoints"])
+        self.assertTrue(body["local_model_enabled"])
+
+    def test_ready_reports_remote_jev_when_local_model_is_disabled(self):
+        with self.make_client(
+            engine=None, enable_local_model=False, jev_api_key="secret"
+        ) as client:
+            response = client.get("/health/ready")
+
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertEqual("ready", body["status"])
+        self.assertEqual("jev", body["backend"])
+        self.assertEqual("jev-latest", body["model"])
+        self.assertFalse(body["local_model_enabled"])
+        self.assertEqual([], body["loaded_checkpoints"])
+
+    def test_ready_requires_jev_api_key_when_local_model_is_disabled(self):
+        with self.make_client(engine=None, enable_local_model=False) as client:
+            response = client.get("/health/ready")
+
+        self.assertEqual(503, response.status_code)
+        self.assertIn("JEV_API_KEY", response.json()["detail"])
 
     def test_decision_returns_the_mapped_answers(self):
         with self.make_client() as client:
@@ -176,6 +207,34 @@ class AppTests(unittest.TestCase):
             )
 
         self.assertEqual(413, response.status_code)
+
+    def test_decision_uses_remote_jev_when_local_model_is_disabled(self):
+        remote = {"model": "jev-1.13.0", "answers": RAW_ANSWERS}
+        with patch(
+            "app.engine.urlopen", return_value=FakeHTTPResponse(remote)
+        ), self.make_client(
+            engine=None, enable_local_model=False, jev_api_key="secret"
+        ) as client:
+            response = client.post(
+                "/v1/decision", json={"state": {"request": "帮我写一个排序函数"}}
+            )
+
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertEqual("jev-1.13.0", body["checkpoint"])
+        self.assertEqual("reasoning", body["answers"]["routing__target_model"]["choice"])
+
+    def test_explicit_local_backend_fails_when_local_model_is_disabled(self):
+        with self.make_client(
+            engine=None, enable_local_model=False, jev_api_key="secret"
+        ) as client:
+            response = client.post(
+                "/v1/decision",
+                json={"backend": "local", "state": {"request": "测试"}},
+            )
+
+        self.assertEqual(503, response.status_code)
+        self.assertIn("ENABLE_LOCAL_MODEL", response.json()["detail"])
 
 
 class DecisionServiceTests(unittest.TestCase):
@@ -242,6 +301,29 @@ class DecisionServiceTests(unittest.TestCase):
         self.assertIn("routing__target_model", questions)
         self.assertIn("safety__prompt_injection", questions)
 
+    def test_default_backend_follows_the_service_setting(self):
+        local = FakeEngine({"answers": {}})
+        jev = FakeEngine({"model": "jev-1.13.0", "answers": RAW_ANSWERS})
+        service = DecisionService(
+            local, self.policy, jev_engine=jev, default_backend="jev"
+        )
+
+        service.route({"request": "测试"})
+
+        self.assertEqual([], local.calls)
+        self.assertEqual(1, len(jev.calls))
+
+    def test_local_backend_fails_when_the_local_engine_is_disabled(self):
+        service = DecisionService(
+            None,
+            self.policy,
+            jev_engine=FakeEngine({"answers": {}}),
+            default_backend="jev",
+        )
+
+        with self.assertRaises(LocalModelDisabledError):
+            service.route({"request": "测试"}, backend="local")
+
     def test_unknown_backend_is_rejected(self):
         service = DecisionService(FakeEngine({"answers": {}}), self.policy)
         with self.assertRaises(ValueError):
@@ -258,6 +340,30 @@ class DecisionServiceTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_local_model_toggle_controls_the_default_backend(self):
+        self.assertTrue(make_settings().enable_local_model)
+        self.assertEqual("local", make_settings().default_backend)
+        self.assertEqual(
+            "jev", make_settings(enable_local_model=False).default_backend
+        )
+
+    def test_vllm_settings_are_ignored_when_local_model_is_disabled(self):
+        make_settings(
+            enable_local_model=False,
+            vllm_base_url="not-a-url",
+            vllm_model="",
+            vllm_timeout_seconds=0,
+            vllm_startup_timeout_seconds=0,
+            vllm_max_workers=0,
+        ).validate()
+
+    def test_local_model_toggle_is_read_from_the_environment(self):
+        with patch.dict(os.environ, {"ENABLE_LOCAL_MODEL": "false"}, clear=True):
+            settings = Settings.from_env()
+
+        self.assertFalse(settings.enable_local_model)
+        self.assertEqual("jev", settings.default_backend)
+
     def test_vllm_settings_are_validated(self):
         make_settings().validate()
         with self.assertRaises(ValueError):

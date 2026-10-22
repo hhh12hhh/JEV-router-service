@@ -5,9 +5,15 @@
 服务把后端返回的校准概率整理成稳定的 `answers` 结构，不做阈值判断、不解析路由，
 也不使用 System 2 生成路径。
 
+`.env` 中的 `ENABLE_LOCAL_MODEL` 控制是否加载本地模型：设为 `false` 时不会启动
+本地 vLLM、不占用 GPU，所有请求只走线上 TypeSafe Jev。
+
 ```text
 client ──> jev27-router :8100 ──> jev27-vllm :8000  (JEV-27B, System 1)
                               └──> api.typesafe.ai   (backend="jev")
+
+# ENABLE_LOCAL_MODEL=false
+client ──> jev27-router :8100 ──> api.typesafe.ai   (backend 默认为 "jev")
 ```
 
 JEV-27B 是 Qwen3.8-27B 上的双模式模型：System 1 用 LoRA + 决策头做一次前向，
@@ -31,7 +37,7 @@ JEV-router-service/
 │   ├── download_model.sh   # 下载 JEV-27B（约 54 GB）
 │   ├── smoke_vllm.sh       # 直连 vLLM 的冒烟测试
 │   └── smoke_test.sh       # 经 router 的端到端冒烟测试
-├── tests/test_service.py   # 30 个单测，不加载模型
+├── tests/test_service.py   # 40 个单测，不加载模型
 ├── Dockerfile              # 只包含 router，不包含 torch/vLLM
 ├── docker-compose.yml      # jev27-vllm + jev27-router
 ├── requirements.txt
@@ -87,6 +93,13 @@ VLLM_MODEL=autotrust/JEV-27B
 VLLM_MAX_MODEL_LEN=32768
 ```
 
+如果只使用线上模型，不需要下载 54 GB 权重，设置：
+
+```dotenv
+ENABLE_LOCAL_MODEL=false
+JEV_API_KEY=your-typesafe-api-key
+```
+
 如果 `.env` 里已有旧的 `LAYA_*` 变量，可以删掉；新代码不再读取它们。
 
 ### 3. 启动
@@ -96,7 +109,16 @@ docker compose up -d --build
 docker compose logs -f jev27-vllm
 ```
 
-首次启动会拉取 vLLM 镜像并加载约 54 GB 权重。就绪检查：
+`ENABLE_LOCAL_MODEL=false` 时执行同一条命令即可：`jev27-vllm` 容器会打印
+`local JEV-27B model disabled; skipping load.` 后以退出码 0 结束，不加载权重，
+router 只连接线上 Jev。此时 `/health/ready` 返回的 `backend` 为 `jev`。
+如果机器没有 GPU、也不想拉取 vLLM 镜像，可以只启动 router：
+
+```bash
+docker compose up -d --build jev27-router
+```
+
+启用本地模型时，首次启动会拉取 vLLM 镜像并加载约 54 GB 权重。就绪检查：
 
 ```bash
 curl http://127.0.0.1:8000/v1/decide/info
@@ -169,8 +191,10 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 }
 ```
 
-- `backend: "local"`（默认）：调用本地 vLLM 的 `/v1/decide`。
+- `backend: "local"`：调用本地 vLLM 的 `/v1/decide`。`ENABLE_LOCAL_MODEL=true`
+  时这是默认值；关闭本地模型后显式传 `local` 会返回 503。
 - `backend: "jev"`：把同一份 `state` 和 `questions` 转发给 TypeSafe AI Jev。
+- `backend` 省略时：本地模型启用则走 `local`，关闭则走 `jev`。
 - `request_id`、`backend` 均可省略。
 
 三个业务接口：
@@ -227,6 +251,7 @@ curl -X POST http://127.0.0.1:8100/v1/decision \
 | `POLICY_PATH` | `/app/config/policy.yaml` | 策略文件路径；可切到 `/app/config/policy.en.yaml` |
 | `MAX_STATE_CHARS` | `4000` | `state` 序列化后的最大字符数，超限 413 |
 | `ENABLE_RULE_CHECKS` | `true` | 是否启用本地安全规则 |
+| `ENABLE_LOCAL_MODEL` | `true` | 是否启动并加载本地 JEV-27B；`false` 时只走线上 Jev |
 | `VLLM_BASE_URL` | `http://127.0.0.1:8000` | vLLM 地址；Compose 内为 `http://jev27-vllm:8000` |
 | `VLLM_MODEL` | `autotrust/JEV-27B` | vLLM `--served-model-name`，也用于响应 `checkpoint` |
 | `VLLM_TIMEOUT_SECONDS` | `60` | 单次 `/v1/decide` 超时 |
@@ -251,8 +276,8 @@ curl -X POST http://127.0.0.1:8100/v1/decision \
 python -m unittest discover -s tests -t . -v
 ```
 
-当前覆盖 30 项：策略组装、`state` 透传、choice/noul/score 映射、8 问并批、
-健康等待、超时、上游 5xx、Jev 请求契约和配置校验。
+当前覆盖 40 项：策略组装、`state` 透传、choice/noul/score 映射、8 问并批、
+健康等待、超时、上游 5xx、Jev 请求契约、本地模型开关和配置校验。
 
 本地只跑 router（已有可用的 vLLM）：
 
@@ -260,6 +285,15 @@ python -m unittest discover -s tests -t . -v
 pip install -r requirements.txt
 $env:POLICY_PATH="./config/policy.yaml"
 $env:VLLM_BASE_URL="http://127.0.0.1:8000"
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8100 --workers 1
+```
+
+只连线上 Jev、不启动本地模型：
+
+```powershell
+$env:POLICY_PATH="./config/policy.yaml"
+$env:ENABLE_LOCAL_MODEL="false"
+$env:JEV_API_KEY="your-typesafe-api-key"
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8100 --workers 1
 ```
 
@@ -306,7 +340,10 @@ bash scripts/smoke_test.sh
 | `serve_decide: start vLLM with --lora-modules ...` | 确认 Compose 的 `--lora-modules jev-decision=...` 没被覆盖 |
 | `ModuleNotFoundError: vllm.entrypoints.launchers...` | `serve_decide.py` 与镜像版本不匹配，改用作者测试的 nightly |
 | 启动 OOM | 降低 `VLLM_MAX_MODEL_LEN` / `VLLM_GPU_MEMORY_UTILIZATION`，或 TP=2 |
+| `Free memory on device cuda:N ... less than desired GPU memory utilization` | 该卡已被其他进程占用；把 `VLLM_GPU_MEMORY_UTILIZATION` 降到 `0.65` 左右，或换空闲 GPU / 释放该卡 |
 | router 返回 503 `model is not ready` | vLLM 还在加载；看 `docker compose logs -f jev27-vllm` |
+| router 返回 503 `local model is disabled` | `.env` 里 `ENABLE_LOCAL_MODEL=false`；改用 `backend: "jev"` 或重新启用本地模型 |
+| `ENABLE_LOCAL_MODEL=false` 时 `/health/ready` 返回 503 | 未配置 `JEV_API_KEY`；线上 Jev 必须带 API key |
 | router 返回 502 | `/v1/decide` 上游失败；检查 vLLM 日志和 `VLLM_BASE_URL` |
 | 中文请求解析失败（Windows Git Bash） | 不要把中文直接放进 `curl -d`，用 `--data-binary @body.json` 或 smoke 脚本 |
 

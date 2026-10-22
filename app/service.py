@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol
 
+from .engine import LocalModelDisabledError
 from .policy import Policy, RouteDefinition
 from .schemas import DEFAULT_BACKEND, Backend
 from .security_rules import RuleMatch, scan_text
@@ -38,20 +39,30 @@ class DecisionService:
 
     def __init__(
         self,
-        engine: DecisionEngine,
+        engine: DecisionEngine | None,
         policy: Policy,
         enable_rules: bool = True,
         jev_engine: DecisionEngine | None = None,
+        default_backend: Backend = DEFAULT_BACKEND,
     ):
         self.engine = engine
         self.jev_engine = jev_engine
         self.policy = policy
         self.enable_rules = enable_rules
+        self.default_backend = default_backend
 
-    def _engine(self, backend: str) -> DecisionEngine:
-        if backend == "local":
+    def resolve_backend(self, backend: Backend | None) -> Backend:
+        return backend or self.default_backend
+
+    def _engine(self, backend: Backend | None) -> DecisionEngine:
+        effective = self.resolve_backend(backend)
+        if effective == "local":
+            if self.engine is None:
+                raise LocalModelDisabledError(
+                    "local model is disabled (ENABLE_LOCAL_MODEL=false); use backend=jev"
+                )
             return self.engine
-        if backend == "jev" and self.jev_engine is not None:
+        if effective == "jev" and self.jev_engine is not None:
             return self.jev_engine
         raise ValueError(f"unsupported inference backend: {backend}")
 
@@ -63,13 +74,13 @@ class DecisionService:
             }
         }
 
-    def route(self, state: dict[str, Any], backend: Backend = DEFAULT_BACKEND) -> dict[str, Any]:
+    def route(self, state: dict[str, Any], backend: Backend | None = None) -> dict[str, Any]:
         return self._engine(backend).predict(state, self._route_questions())
 
-    def safety(self, state: dict[str, Any], backend: Backend = DEFAULT_BACKEND) -> dict[str, Any]:
+    def safety(self, state: dict[str, Any], backend: Backend | None = None) -> dict[str, Any]:
         return self._engine(backend).predict(state, build_safety_questions(self.policy))
 
-    def decide(self, state: dict[str, Any], backend: Backend = DEFAULT_BACKEND) -> dict[str, Any]:
+    def decide(self, state: dict[str, Any], backend: Backend | None = None) -> dict[str, Any]:
         questions = build_safety_questions(self.policy)
         questions.update(self._route_questions())
         return self._engine(backend).predict(state, questions)
