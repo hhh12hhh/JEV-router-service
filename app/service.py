@@ -35,7 +35,7 @@ def build_safety_questions(policy: Policy) -> dict[str, Any]:
 
 
 class DecisionService:
-    """Builds questions from policy.yaml and sends them to vLLM JEV-27B or remote Jev."""
+    """Builds questions from policy.yaml and sends them to the active engine."""
 
     def __init__(
         self,

@@ -1,39 +1,40 @@
 services:
+  # --------------------------------------------------------------------------
+  # autotrust/JEV-27B -- vLLM + serve_decide.py, bare /v1/decide protocol
+  # --------------------------------------------------------------------------
   jev27-vllm:
     image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.31.0}
     container_name: jev27-vllm
-    # Exit 0 without loading weights when ENABLE_LOCAL_MODEL=false, so a clean
-    # exit must not be restarted. Real crashes still restart.
     restart: on-failure
-    # serve_decide.py is shipped inside the model repository and adds POST /v1/decide.
-    # Fail fast with a readable message when the 54 GB model directory was not mounted.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
-        case "$(printf '%s' "$${ENABLE_LOCAL_MODEL:-true}" | tr 'A-Z' 'a-z')" in
-          1|true|yes|on) ;;
+        ACTIVE="$$(printf '%s' "$${ACTIVE_MODEL:-JEV27}" | tr 'A-Z' 'a-z')"
+        case "$$ACTIVE" in
+          jev27|autotrust/jev-27b|jev-27b|jev-local) ;;
           *)
-            echo "ENABLE_LOCAL_MODEL=$${ENABLE_LOCAL_MODEL:-true}: local JEV-27B model disabled; skipping load."
+            echo "ACTIVE_MODEL=$${ACTIVE_MODEL:-JEV27}: JEV-27B not selected; skipping load."
             exit 0
             ;;
         esac
-        test -f /models/JEV-27B/config.json || { echo "ERROR: missing /models/JEV-27B/config.json" >&2; exit 1; }
-        test -f /models/JEV-27B/serve_decide.py || { echo "ERROR: missing /models/JEV-27B/serve_decide.py" >&2; exit 1; }
-        test -f /models/JEV-27B/calibration.json || { echo "ERROR: missing /models/JEV-27B/calibration.json" >&2; exit 1; }
-        test -f /models/JEV-27B/adapter_vllm/adapter_config.json || { echo "ERROR: missing adapter_vllm/adapter_config.json" >&2; exit 1; }
-        test -f /models/JEV-27B/adapter_vllm/decision_head.json || { echo "ERROR: missing adapter_vllm/decision_head.json" >&2; exit 1; }
-        exec python3 /models/JEV-27B/serve_decide.py \
-          --model /models/JEV-27B \
-          --served-model-name "${VLLM_MODEL:-autotrust/JEV-27B}" \
+        MODEL=/models/JEV-27B
+        test -f "$$MODEL/config.json" || { echo "ERROR: missing $$MODEL/config.json" >&2; exit 1; }
+        test -f "$$MODEL/serve_decide.py" || { echo "ERROR: missing $$MODEL/serve_decide.py" >&2; exit 1; }
+        test -f "$$MODEL/calibration.json" || { echo "ERROR: missing $$MODEL/calibration.json" >&2; exit 1; }
+        test -f "$$MODEL/adapter_vllm/adapter_config.json" || { echo "ERROR: missing adapter_vllm/adapter_config.json" >&2; exit 1; }
+        test -f "$$MODEL/adapter_vllm/decision_head.json" || { echo "ERROR: missing adapter_vllm/decision_head.json" >&2; exit 1; }
+        exec python3 "$$MODEL/serve_decide.py" \
+          --model "$$MODEL" \
+          --served-model-name "$${JEV27_MODEL:-autotrust/JEV-27B}" \
           --enable-lora \
           --max-lora-rank 32 \
-          --lora-modules jev-decision=/models/JEV-27B/adapter_vllm \
+          --lora-modules jev-decision="$$MODEL/adapter_vllm" \
           --logprobs-mode processed_logprobs \
-          --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" \
-          --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION:-0.90}" \
-          --tensor-parallel-size "${VLLM_TENSOR_PARALLEL_SIZE:-1}" \
+          --max-model-len "$${JEV27_MAX_MODEL_LEN:-32768}" \
+          --gpu-memory-utilization "$${JEV27_GPU_MEMORY_UTILIZATION:-0.90}" \
+          --tensor-parallel-size "$${JEV27_TENSOR_PARALLEL_SIZE:-1}" \
           --enable-prefix-caching \
           --mamba-cache-mode align \
           --host 0.0.0.0 \
@@ -41,17 +42,20 @@ services:
     environment:
       HF_HOME: /models/huggingface
       VLLM_LOGGING_LEVEL: ${VLLM_LOGGING_LEVEL:-INFO}
-      ENABLE_LOCAL_MODEL: ${ENABLE_LOCAL_MODEL:-true}
-      # For tensor-parallel-size > 1, set CUDA_VISIBLE_DEVICES=0,1 in .env.
-      CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-0}
+      ACTIVE_MODEL: ${ACTIVE_MODEL:-JEV27}
+      JEV27_MODEL: ${JEV27_MODEL:-autotrust/JEV-27B}
+      JEV27_MAX_MODEL_LEN: ${JEV27_MAX_MODEL_LEN:-32768}
+      JEV27_GPU_MEMORY_UTILIZATION: ${JEV27_GPU_MEMORY_UTILIZATION:-0.90}
+      JEV27_TENSOR_PARALLEL_SIZE: ${JEV27_TENSOR_PARALLEL_SIZE:-1}
+      # Set JEV27_GPU=0 or 0,1 in .env; a comma-separated value enables TP>1.
+      CUDA_VISIBLE_DEVICES: ${JEV27_GPU:-0}
     volumes:
       - ${JEV27_MODEL_DIR:-./models/JEV-27B}:/models/JEV-27B:ro
       - jev27-hf-cache:/models/huggingface
     shm_size: "16gb"
     ipc: host
     ports:
-      # Keep the raw vLLM API on loopback; the router talks to it over the compose network.
-      - "127.0.0.1:${VLLM_PORT:-8000}:8000"
+      - "127.0.0.1:${JEV27_PORT:-8000}:8000"
     deploy:
       resources:
         reservations:
@@ -67,21 +71,293 @@ services:
         - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5); urllib.request.urlopen('http://127.0.0.1:8000/v1/decide/info', timeout=5)"
       interval: 30s
       timeout: 10s
-      # Loading 54 GB of weights plus CUDA graphs and the LoRA adapter takes 3-8 minutes;
-      # slow disks can take longer. Keep a 20 minute grace period before counting failures.
       start_period: 1200s
       retries: 30
 
+  # --------------------------------------------------------------------------
+  # PelaAI/KnowLine-26B-A4B-Gen2.5 -- SGLang + knowline_server /v1/systemone
+  # --------------------------------------------------------------------------
+  knowline26b:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.knowline
+    image: jev-knowline:1.0.0
+    container_name: knowline26b
+    restart: on-failure
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -eu
+        ACTIVE="$$(printf '%s' "$${ACTIVE_MODEL:-JEV27}" | tr 'A-Z' 'a-z')"
+        case "$$ACTIVE" in
+          knowline_26b|pelaai/knowline-26b-a4b-gen2.5|knowline-26b|knowline-26b-a4b) ;;
+          *)
+            echo "ACTIVE_MODEL=$${ACTIVE_MODEL:-JEV27}: KnowLine-26B not selected; skipping load."
+            exit 0
+            ;;
+        esac
+        MODEL=/models/KnowLine-26B-A4B-Gen2.5
+        test -f "$$MODEL/config.json" || { echo "ERROR: missing $$MODEL/config.json" >&2; exit 1; }
+        test -f "$$MODEL/knowline_server.py" || { echo "ERROR: missing $$MODEL/knowline_server.py" >&2; exit 1; }
+        test -f "$$MODEL/knowline_layout.py" || { echo "ERROR: missing $$MODEL/knowline_layout.py" >&2; exit 1; }
+        python3 -m sglang.launch_server \
+          --model-path "$$MODEL" \
+          --served-model-name m \
+          --tp "$${KNOWLINE_26B_TENSOR_PARALLEL_SIZE:-1}" \
+          --mem-fraction-static "$${KNOWLINE_26B_MEM_FRACTION:-0.85}" \
+          --enable-fp32-lm-head \
+          --host 127.0.0.1 \
+          --port 9080 &
+        SGLANG_PID=$$!
+        while ! python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9080/health', timeout=5)" 2>/dev/null; do
+          kill -0 "$$SGLANG_PID" 2>/dev/null || { echo "SGLang exited before becoming healthy" >&2; exit 1; }
+          sleep 5
+        done
+        python3 "$$MODEL/knowline_server.py" \
+          --model "$$MODEL" \
+          --backend sglang \
+          --url http://127.0.0.1:9080 \
+          --served-model-name m \
+          --temperature 1 \
+          --workers "$${KNOWLINE_26B_WORKERS:-16}" \
+          --host 0.0.0.0 \
+          --port 8080 &
+        WRAPPER_PID=$$!
+        trap 'kill $$SGLANG_PID $$WRAPPER_PID 2>/dev/null || true' TERM INT
+        wait -n "$$SGLANG_PID" "$$WRAPPER_PID"
+        STATUS=$$?
+        kill "$$SGLANG_PID" "$$WRAPPER_PID" 2>/dev/null || true
+        exit $$STATUS
+    environment:
+      CUDA_VISIBLE_DEVICES: ${KNOWLINE_26B_GPU:-1}
+      ACTIVE_MODEL: ${ACTIVE_MODEL:-JEV27}
+      KNOWLINE_26B_TENSOR_PARALLEL_SIZE: ${KNOWLINE_26B_TENSOR_PARALLEL_SIZE:-1}
+      KNOWLINE_26B_MEM_FRACTION: ${KNOWLINE_26B_MEM_FRACTION:-0.85}
+      KNOWLINE_26B_WORKERS: ${KNOWLINE_26B_WORKERS:-16}
+      HF_HOME: /models/huggingface
+    volumes:
+      - ${KNOWLINE_26B_MODEL_DIR:-./models/KnowLine-26B-A4B-Gen2.5}:/models/KnowLine-26B-A4B-Gen2.5:ro
+      - jev27-hf-cache:/models/huggingface
+    shm_size: "16gb"
+    ipc: host
+    ports:
+      - "127.0.0.1:${KNOWLINE_26B_PORT:-8080}:8080"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      start_period: 1800s
+      retries: 30
+
+  # --------------------------------------------------------------------------
+  # openjev/OpenJev-1.1 -- vLLM 0.29.0 (systemone helper is a separate service)
+  # --------------------------------------------------------------------------
+  openjev11-vllm:
+    image: ${OPENJEV_11_VLLM_IMAGE:-vllm/vllm-openai:v0.29.0}
+    container_name: openjev11-vllm
+    restart: on-failure
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        ACTIVE="$$(printf '%s' "$${ACTIVE_MODEL:-JEV27}" | tr 'A-Z' 'a-z')"
+        case "$$ACTIVE" in
+          openjev_11|openjev/openjev-1.1|openjev|openjev-1.1|openjev-27b|open-jev) ;;
+          *)
+            echo "ACTIVE_MODEL=$${ACTIVE_MODEL:-JEV27}: OpenJev-1.1 not selected; skipping load."
+            exit 0
+            ;;
+        esac
+        MODEL=/models/OpenJev-1.1
+        test -f "$$MODEL/config.json" || { echo "ERROR: missing $$MODEL/config.json" >&2; exit 1; }
+        exec vllm serve "$$MODEL" \
+          --host 0.0.0.0 \
+          --served-model-name qwen \
+          --port 8000 \
+          --enable-prefix-caching \
+          --max-model-len "$${OPENJEV_11_MAX_MODEL_LEN:-16384}" \
+          --gpu-memory-utilization "$${OPENJEV_11_GPU_MEMORY_UTILIZATION:-0.90}" \
+          --limit-mm-per-prompt '{"image":1}' \
+          --trust-remote-code \
+          --max-num-seqs "$${OPENJEV_11_MAX_NUM_SEQS:-256}" \
+          --max-logprobs 64 \
+          --gdn-prefill-backend triton \
+          --quantization "$${OPENJEV_11_QUANTIZATION:-fp8}" \
+          --tensor-parallel-size "$${OPENJEV_11_TENSOR_PARALLEL_SIZE:-1}"
+    environment:
+      ACTIVE_MODEL: ${ACTIVE_MODEL:-JEV27}
+      CUDA_VISIBLE_DEVICES: ${OPENJEV_11_GPU:-2}
+      HF_HOME: /models/huggingface
+      VLLM_LOGGING_LEVEL: ${VLLM_LOGGING_LEVEL:-INFO}
+    volumes:
+      - ${OPENJEV_11_MODEL_DIR:-./models/OpenJev-1.1}:/models/OpenJev-1.1:ro
+      - jev27-hf-cache:/models/huggingface
+    shm_size: "16gb"
+    ipc: host
+    ports:
+      - "127.0.0.1:${OPENJEV_11_VLLM_PORT:-18000}:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      start_period: 1800s
+      retries: 30
+
+  openjev11-helper:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.openjev-helper
+    image: jev-openjev-helper:1.0.0
+    container_name: openjev11-helper
+    restart: on-failure
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -eu
+        ACTIVE="$$(printf '%s' "$${ACTIVE_MODEL:-JEV27}" | tr 'A-Z' 'a-z')"
+        case "$$ACTIVE" in
+          openjev_11|openjev/openjev-1.1|openjev|openjev-1.1|openjev-27b|open-jev) ;;
+          *)
+            echo "ACTIVE_MODEL=$${ACTIVE_MODEL:-JEV27}: OpenJev-1.1 helper not selected; skipping."
+            exit 0
+            ;;
+        esac
+        MODEL=/models/OpenJev-1.1
+        test -f "$$MODEL/helper/compat.py" || { echo "ERROR: missing $$MODEL/helper/compat.py" >&2; exit 1; }
+        test -f "$$MODEL/helper/shim.py" || { echo "ERROR: missing $$MODEL/helper/shim.py" >&2; exit 1; }
+        until python3 -c "import urllib.request; urllib.request.urlopen('http://openjev11-vllm:8000/health', timeout=5)" 2>/dev/null; do
+          sleep 5
+        done
+        exec python3 "$$MODEL/helper/compat.py" --host 0.0.0.0 --port 3000
+    environment:
+      ACTIVE_MODEL: ${ACTIVE_MODEL:-JEV27}
+      VLLM: http://openjev11-vllm:8000/v1
+      TOKENIZER: /models/OpenJev-1.1
+      READOUT_T: ${OPENJEV_11_READOUT_T:-0.85}
+      READOUT_NOUL_T: ${OPENJEV_11_READOUT_NOUL_T:-1.829074}
+      READOUT_NOUL_BIAS: ${OPENJEV_11_READOUT_NOUL_BIAS:-0}
+      READOUT_TARGETED: ${OPENJEV_11_READOUT_TARGETED:-1}
+      READOUT_INSTR_STYLE: ${OPENJEV_11_READOUT_INSTR_STYLE:-pyrepr}
+      SHIM_STAGGER: ${OPENJEV_11_SHIM_STAGGER:-1}
+      READOUT_REPEAT: ${OPENJEV_11_READOUT_REPEAT:-1}
+      SHIM_TOKEN: ${OPENJEV_11_SHIM_TOKEN:-}
+      PYTHONPATH: /models/OpenJev-1.1/helper
+    volumes:
+      - ${OPENJEV_11_MODEL_DIR:-./models/OpenJev-1.1}:/models/OpenJev-1.1:ro
+    ports:
+      - "127.0.0.1:${OPENJEV_11_PORT:-8081}:3000"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/v1/version', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      start_period: 1800s
+      retries: 30
+
+  # --------------------------------------------------------------------------
+  # Fastino/GLiDE-27B -- glide.server /v1/systemone
+  # --------------------------------------------------------------------------
+  glide27b:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.glide
+    image: jev-glide:1.0.0
+    container_name: glide27b
+    restart: on-failure
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -eu
+        ACTIVE="$$(printf '%s' "$${ACTIVE_MODEL:-JEV27}" | tr 'A-Z' 'a-z')"
+        case "$$ACTIVE" in
+          glide_27b|fastino/glide-27b|glide|glide-27b|fastino/glide) ;;
+          *)
+            echo "ACTIVE_MODEL=$${ACTIVE_MODEL:-JEV27}: GLiDE-27B not selected; skipping load."
+            exit 0
+            ;;
+        esac
+        MODEL=/models/GLiDE-27B
+        test -f "$$MODEL/glide/server.py" || { echo "ERROR: missing $$MODEL/glide/server.py" >&2; exit 1; }
+        test -f "$$MODEL/readout.safetensors" || { echo "ERROR: missing $$MODEL/readout.safetensors" >&2; exit 1; }
+        exec python3 -m glide.server \
+          --model "$$MODEL" \
+          --host 0.0.0.0 \
+          --port 8000
+    environment:
+      GLIDE_MODEL: /models/GLiDE-27B
+      GLIDE_MODEL_NAME: glide-27b
+      GLIDE_DEVICE: cuda
+      GLIDE_MAX_LEN: ${GLIDE_MAX_LEN:-40000}
+      GLIDE_TOKEN_BUDGET: ${GLIDE_TOKEN_BUDGET:-16384}
+      GLIDE_MAX_BATCH: ${GLIDE_MAX_BATCH:-16}
+      ACTIVE_MODEL: ${ACTIVE_MODEL:-JEV27}
+      PYTHONPATH: /models/GLiDE-27B
+      CUDA_VISIBLE_DEVICES: ${GLIDE_27B_GPU:-3}
+      HF_HOME: /models/huggingface
+    volumes:
+      - ${GLIDE_27B_MODEL_DIR:-./models/GLiDE-27B}:/models/GLiDE-27B:ro
+      - jev27-hf-cache:/models/huggingface
+    shm_size: "16gb"
+    ipc: host
+    ports:
+      - "127.0.0.1:${GLIDE_27B_PORT:-8082}:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      start_period: 1800s
+      retries: 30
+
+  # --------------------------------------------------------------------------
+  # JEV System One gateway
+  # --------------------------------------------------------------------------
   jev27-router:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jev27-router-service:1.0.0
-    container_name: jev27-router
+    image: jev-systemone-gateway:1.0.0
+    container_name: jev-systemone
     restart: unless-stopped
-    # No hard dependency on jev27-vllm: with ENABLE_LOCAL_MODEL=false the router
-    # only talks to the remote Jev API, and with it enabled the router waits for
-    # vLLM /health itself during startup.
     ports:
       - "${PORT:-8100}:${PORT:-8100}"
     environment:
@@ -89,14 +365,47 @@ services:
       SERVICE_API_KEY: ${SERVICE_API_KEY:-}
       POLICY_PATH: ${POLICY_PATH:-/app/config/policy.yaml}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      MAX_STATE_CHARS: ${MAX_STATE_CHARS:-4000}
+      MAX_STATE_CHARS: ${MAX_STATE_CHARS:-32000}
       ENABLE_RULE_CHECKS: ${ENABLE_RULE_CHECKS:-true}
       ENABLE_LOCAL_MODEL: ${ENABLE_LOCAL_MODEL:-true}
-      VLLM_BASE_URL: ${VLLM_BASE_URL:-http://jev27-vllm:8000}
-      VLLM_MODEL: ${VLLM_MODEL:-autotrust/JEV-27B}
-      VLLM_TIMEOUT_SECONDS: ${VLLM_TIMEOUT_SECONDS:-60}
-      VLLM_STARTUP_TIMEOUT_SECONDS: ${VLLM_STARTUP_TIMEOUT_SECONDS:-900}
-      VLLM_MAX_WORKERS: ${VLLM_MAX_WORKERS:-8}
+      ACTIVE_MODEL: ${ACTIVE_MODEL:-JEV27}
+      DEFAULT_JEV_MODEL: ${DEFAULT_JEV_MODEL:-autotrust/JEV-27B}
+      REQUIRE_ALL_MODELS: ${REQUIRE_ALL_MODELS:-true}
+
+      JEV27_MODEL: ${JEV27_MODEL:-autotrust/JEV-27B}
+      JEV27_BASE_URL: ${JEV27_BASE_URL:-http://jev27-vllm:8000}
+      JEV27_PROTOCOL: decide
+      JEV27_TIMEOUT_SECONDS: ${JEV27_TIMEOUT_SECONDS:-60}
+      JEV27_STARTUP_TIMEOUT_SECONDS: ${JEV27_STARTUP_TIMEOUT_SECONDS:-900}
+      JEV27_MAX_WORKERS: ${JEV27_MAX_WORKERS:-8}
+      JEV27_ALIASES: ${JEV27_ALIASES:-jev-27b,jev-local}
+
+      KNOWLINE_26B_MODEL: ${KNOWLINE_26B_MODEL:-PelaAI/KnowLine-26B-A4B-Gen2.5}
+      KNOWLINE_26B_BASE_URL: ${KNOWLINE_26B_BASE_URL:-http://knowline26b:8080}
+      KNOWLINE_26B_PROTOCOL: systemone
+      KNOWLINE_26B_TIMEOUT_SECONDS: ${KNOWLINE_26B_TIMEOUT_SECONDS:-120}
+      KNOWLINE_26B_STARTUP_TIMEOUT_SECONDS: ${KNOWLINE_26B_STARTUP_TIMEOUT_SECONDS:-1800}
+      KNOWLINE_26B_MAX_WORKERS: ${KNOWLINE_26B_MAX_WORKERS:-4}
+      KNOWLINE_26B_ALIASES: ${KNOWLINE_26B_ALIASES:-knowline-26b,knowline-26b-a4b}
+
+      OPENJEV_11_MODEL: ${OPENJEV_11_MODEL:-openjev/OpenJev-1.1}
+      OPENJEV_11_BASE_URL: ${OPENJEV_11_BASE_URL:-http://openjev11-helper:3000}
+      OPENJEV_11_PROTOCOL: systemone
+      OPENJEV_11_HEALTH_PATH: ${OPENJEV_11_HEALTH_PATH:-/v1/version}
+      OPENJEV_11_API_KEY: ${OPENJEV_11_SHIM_TOKEN:-}
+      OPENJEV_11_TIMEOUT_SECONDS: ${OPENJEV_11_TIMEOUT_SECONDS:-120}
+      OPENJEV_11_STARTUP_TIMEOUT_SECONDS: ${OPENJEV_11_STARTUP_TIMEOUT_SECONDS:-1800}
+      OPENJEV_11_MAX_WORKERS: ${OPENJEV_11_MAX_WORKERS:-4}
+      OPENJEV_11_ALIASES: ${OPENJEV_11_ALIASES:-openjev,openjev-1.1,openjev-27b,open-jev}
+
+      GLIDE_27B_MODEL: ${GLIDE_27B_MODEL:-fastino/GLiDE-27B}
+      GLIDE_27B_BASE_URL: ${GLIDE_27B_BASE_URL:-http://glide27b:8000}
+      GLIDE_27B_PROTOCOL: systemone
+      GLIDE_27B_TIMEOUT_SECONDS: ${GLIDE_27B_TIMEOUT_SECONDS:-120}
+      GLIDE_27B_STARTUP_TIMEOUT_SECONDS: ${GLIDE_27B_STARTUP_TIMEOUT_SECONDS:-1800}
+      GLIDE_27B_MAX_WORKERS: ${GLIDE_27B_MAX_WORKERS:-4}
+      GLIDE_27B_ALIASES: ${GLIDE_27B_ALIASES:-glide,glide-27b,fastino/glide}
+
       JEV_API_URL: ${JEV_API_URL:-https://api.typesafe.ai/v1/systemone}
       JEV_API_KEY: ${JEV_API_KEY:-}
       JEV_MODEL: ${JEV_MODEL:-jev-latest}
@@ -110,6 +419,16 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8100') + '/health/ready', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      start_period: 2400s
+      retries: 5
 
 volumes:
   jev27-hf-cache:

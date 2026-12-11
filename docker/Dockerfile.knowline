@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash curl git build-essential cmake \
+    && rm -rf /var/lib/apt/lists/*
+
+# KnowLine's author-validated stack.  SGLang 0.5.21 ships torch 2.13 and the
+# Gemma 4 kernels; transformers 5.12.1 is required for `gemma4`.
+RUN pip install --upgrade pip \
+    && pip install \
+        "sglang==0.5.21" \
+        "transformers==5.12.1" \
+        requests
+
+WORKDIR /app
+ENTRYPOINT ["/bin/bash", "-lc"]

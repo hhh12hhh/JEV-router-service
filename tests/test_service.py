@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 
 from fastapi.testclient import TestClient
 
-from app.config import Settings
+from app.config import Settings, is_remote_model, select_active_endpoint
 from app.engine import (
     EngineNotReadyError,
     JevConfigurationError,
@@ -22,8 +22,10 @@ from app.engine import (
     VLLMInferenceError,
 )
 from app.policy import load_policy
-from app.schemas import DecisionRequest
+from app.registry import ModelNotFoundError, ModelRegistry
+from app.schemas import DecideRequest, DecisionRequest, SystemOneRequest
 from app.service import DecisionService
+from app.validation import QuestionValidationError, validate_questions
 
 
 POLICY_PATH = Path(__file__).resolve().parents[1] / "config" / "policy.yaml"
@@ -224,8 +226,11 @@ class AppTests(unittest.TestCase):
         self.assertEqual("jev-1.13.0", body["checkpoint"])
         self.assertEqual("reasoning", body["answers"]["routing__target_model"]["choice"])
 
-    def test_explicit_local_backend_fails_when_local_model_is_disabled(self):
-        with self.make_client(
+    def test_backend_field_cannot_switch_the_active_model(self):
+        remote = {"model": "jev-1.13.0", "answers": RAW_ANSWERS}
+        with patch(
+            "app.engine.urlopen", return_value=FakeHTTPResponse(remote)
+        ), self.make_client(
             engine=None, enable_local_model=False, jev_api_key="secret"
         ) as client:
             response = client.post(
@@ -233,8 +238,8 @@ class AppTests(unittest.TestCase):
                 json={"backend": "local", "state": {"request": "测试"}},
             )
 
-        self.assertEqual(503, response.status_code)
-        self.assertIn("ENABLE_LOCAL_MODEL", response.json()["detail"])
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("jev-1.13.0", response.json()["checkpoint"])
 
 
 class DecisionServiceTests(unittest.TestCase):
@@ -467,6 +472,7 @@ class VLLMDecisionEngineTests(unittest.TestCase):
         )
         self.assertEqual(
             {
+                "type": "choice",
                 "choice": "general",
                 "confidence": 0.75,
                 "probabilities": {"fast": 0.05, "general": 0.75, "reasoning": 0.20},
@@ -504,7 +510,8 @@ class VLLMDecisionEngineTests(unittest.TestCase):
         self.assertEqual("noul", payload["kind"])
         self.assertNotIn("options", payload)
         self.assertEqual(
-            {"noul": 0.97}, result["answers"]["safety__prompt_injection"]
+            {"type": "noul", "noul": 0.97},
+            result["answers"]["safety__prompt_injection"],
         )
 
     def test_score_question_returns_the_expected_value(self):
@@ -546,7 +553,8 @@ class VLLMDecisionEngineTests(unittest.TestCase):
         self.assertEqual(8, len(result["answers"]))
         self.assertIn("routing__target_model", result["answers"])
         self.assertEqual(
-            {"noul": 0.8}, result["answers"]["safety__prompt_injection"]
+            {"type": "noul", "noul": 0.8},
+            result["answers"]["safety__prompt_injection"],
         )
 
     def test_upstream_http_error_is_wrapped(self):
@@ -629,6 +637,453 @@ class JevDecisionEngineTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(JevInferenceError, "answers"):
                 engine.predict({"request": "测试"}, {"risk": {"type": "noul"}})
+
+
+class FakeSystemOneEngine:
+    """A ready System One backend that echoes TypeSafe-shaped answers."""
+
+    ready = True
+    loaded_checkpoints = ["glide-27b"]
+
+    def __init__(self, model="glide-27b"):
+        self.model = model
+        self.calls = []
+
+    def load(self):
+        pass
+
+    def close(self):
+        pass
+
+    def predict(self, state, questions):
+        self.calls.append((state, questions))
+        answers = {}
+        for name, question in questions.items():
+            kind = question["type"]
+            if kind == "choice":
+                criteria = list(question["criteria"])
+                probabilities = {
+                    label: (0.8 if index == 0 else 0.2 / max(1, len(criteria) - 1))
+                    for index, label in enumerate(criteria)
+                }
+                answers[name] = {
+                    "type": "choice",
+                    "choice": criteria[0],
+                    "confidence": 0.8,
+                    "probabilities": probabilities,
+                }
+            elif kind == "noul":
+                answers[name] = {"type": "noul", "noul": 0.9}
+            else:
+                answers[name] = {
+                    "type": "score",
+                    "score": 1.0,
+                    "confidence": 0.7,
+                    "legend": {"0": "low", "1": "high"},
+                    "probabilities": {"0": 0.2, "1": 0.8},
+                }
+        return {
+            "model": self.model,
+            "answers": answers,
+            "usage": {"input_tokens": 10, "output_tokens": 0},
+        }
+
+
+class SystemOneApiTests(unittest.TestCase):
+    def make_client(self, **overrides):
+        from app.main import create_app
+
+        settings = make_settings(**overrides)
+        return TestClient(
+            create_app(
+                settings=settings,
+                policy=load_policy(POLICY_PATH),
+                engines={"glide-27b": FakeSystemOneEngine()},
+            )
+        )
+
+    def test_systemone_returns_typesafe_shape(self):
+        with self.make_client() as client:
+            response = client.post(
+                "/v1/systemone",
+                json={
+                    "model": "glide-27b",
+                    "state": "Order #4821 went to the wrong address.",
+                    "questions": {
+                        "action": {
+                            "type": "choice",
+                            "instructions": "What should support do?",
+                            "criteria": {"resend": "Re-ship", "refund": "Refund"},
+                        },
+                        "urgent": {
+                            "type": "noul",
+                            "instructions": "Is this urgent?",
+                        },
+                    },
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertEqual("glide-27b", body["model"])
+        self.assertEqual("choice", body["answers"]["action"]["type"])
+        self.assertIn("probabilities", body["answers"]["action"])
+        self.assertEqual(0.9, body["answers"]["urgent"]["noul"])
+        self.assertEqual({"input_tokens", "output_tokens"}, set(body["usage"]))
+        self.assertTrue(response.headers["x-typesafe-request-id"].startswith("jev-"))
+
+    def test_systemone_ignores_model_and_uses_the_active_model(self):
+        with self.make_client() as client:
+            response = client.post(
+                "/v1/systemone",
+                json={
+                    "model": "nope",
+                    "state": "x",
+                    "questions": {"q": {"type": "noul", "instructions": "?"}},
+                },
+            )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("glide-27b", response.json()["model"])
+
+    def test_systemone_bearer_auth(self):
+        with self.make_client(api_key="secret") as client:
+            body = {
+                "state": "x",
+                "questions": {"q": {"type": "noul", "instructions": "?"}},
+            }
+            self.assertEqual(401, client.post("/v1/systemone", json=body).status_code)
+            self.assertEqual(
+                200,
+                client.post(
+                    "/v1/systemone",
+                    json=body,
+                    headers={"Authorization": "Bearer secret"},
+                ).status_code,
+            )
+
+    def test_systemone_rejects_invalid_questions(self):
+        with self.make_client() as client:
+            response = client.post(
+                "/v1/systemone",
+                json={
+                    "state": "x",
+                    "questions": {"q": {"type": "box", "instructions": "?"}},
+                },
+            )
+        self.assertEqual(422, response.status_code)
+        self.assertEqual("value_error", response.json()["detail"][0]["type"])
+
+    def test_models_lists_typesafe_and_openai_shapes(self):
+        with self.make_client() as client:
+            response = client.get("/v1/models")
+
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertEqual("list", body["object"])
+        self.assertTrue(body["models"])
+        self.assertEqual(1, len(body["models"]))
+        self.assertEqual(1, len(body["data"]))
+        self.assertEqual({"name", "description", "release_date"}, set(body["models"][0]))
+        self.assertEqual(body["models"][0]["name"], body["data"][0]["id"])
+
+    def test_decide_endpoint_converts_a_systemone_backend(self):
+        with self.make_client() as client:
+            response = client.post(
+                "/v1/decide",
+                json={
+                    "model": "glide-27b",
+                    "kind": "choice",
+                    "state": "x",
+                    "question": "Which one?",
+                    "options": ["a", "b"],
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertEqual("choice", body["kind"])
+        self.assertEqual(["a", "b"], body["options"])
+        self.assertEqual(0, body["choice_index"])
+        self.assertEqual("glide-27b", body["model"])
+
+    def test_systemone_maps_the_bare_decide_backend(self):
+        from app.main import create_app
+
+        engine = ready_engine()
+
+        def fake_urlopen(request, timeout=None):
+            payload = decode(request)
+            if payload["kind"] == "choice":
+                return FakeHTTPResponse(
+                    {"probabilities": [0.1, 0.7, 0.2], "choice_index": 1}
+                )
+            if payload["kind"] == "noul":
+                return FakeHTTPResponse({"probabilities": [0.1, 0.9]})
+            return FakeHTTPResponse(
+                {"probabilities": [0.01, 0.02, 0.05, 0.12, 0.6, 0.2]}
+            )
+
+        app = create_app(
+            settings=make_settings(),
+            policy=load_policy(POLICY_PATH),
+            engine=engine,
+        )
+        with patch("app.engine.urlopen", fake_urlopen), TestClient(app) as client:
+            response = client.post(
+                "/v1/systemone",
+                json={
+                    "state": "x",
+                    "questions": {
+                        "route": {
+                            "type": "choice",
+                            "instructions": "Which?",
+                            "criteria": {"a": "A", "b": "B", "c": "C"},
+                        },
+                        "risk": {"type": "noul", "instructions": "Risky?"},
+                        "priority": {
+                            "type": "score",
+                            "instructions": "How urgent?",
+                            "criteria": ["0", "1", "2", "3", "4", "5"],
+                        },
+                    },
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertEqual("b", body["answers"]["route"]["choice"])
+        self.assertEqual(0.9, body["answers"]["risk"]["noul"])
+        self.assertAlmostEqual(3.88, body["answers"]["priority"]["score"])
+        self.assertEqual("5", body["answers"]["priority"]["legend"]["5"])
+
+
+class SystemOneEngineTests(unittest.TestCase):
+    def systemone_engine(self):
+        engine = VLLMDecisionEngine(
+            make_settings(),
+            model="glide-27b",
+            base_url="http://127.0.0.1:8082",
+            protocol="systemone",
+            aliases=("glide",),
+        )
+        with patch("app.engine.urlopen", return_value=FakeHTTPResponse({})):
+            engine.load()
+        return engine
+
+    def test_systemone_posts_the_whole_batch_once(self):
+        engine = self.systemone_engine()
+        sent = {}
+
+        def fake_urlopen(request, timeout=None):
+            sent["request"] = request
+            return FakeHTTPResponse(
+                {
+                    "model": "glide-27b",
+                    "answers": {
+                        "a": {
+                            "type": "choice",
+                            "choice": "x",
+                            "confidence": 0.8,
+                            "probabilities": {"x": 0.8, "y": 0.2},
+                        },
+                        "b": {"type": "noul", "noul": 0.9, "confidence": 0.8},
+                    },
+                    "usage": {"input_tokens": 12, "output_tokens": 0},
+                }
+            )
+
+        questions = {
+            "a": {"type": "choice", "instructions": "?", "criteria": {"x": "", "y": ""}},
+            "b": {"type": "noul", "instructions": "?"},
+        }
+        with patch("app.engine.urlopen", fake_urlopen):
+            result = engine.predict({"request": "x"}, questions)
+
+        payload = decode(sent["request"])
+        self.assertEqual("http://127.0.0.1:8082/v1/systemone", sent["request"].full_url)
+        self.assertEqual("glide-27b", payload["model"])
+        self.assertEqual(questions, payload["questions"])
+        self.assertEqual({"type": "noul", "noul": 0.9}, result["answers"]["b"])
+        self.assertEqual(12, result["usage"]["input_tokens"])
+
+    def test_systemone_score_uses_expected_level(self):
+        engine = self.systemone_engine()
+        with patch(
+            "app.engine.urlopen",
+            return_value=FakeHTTPResponse(
+                {
+                    "answers": {
+                        "s": {
+                            "type": "score",
+                            "score": 1,
+                            "expected_level": 1.75,
+                            "confidence": 0.6,
+                            "probabilities": {"0": 0.25, "1": 0.75},
+                        }
+                    }
+                }
+            ),
+        ):
+            result = engine.predict(
+                {"request": "x"},
+                {
+                    "s": {
+                        "type": "score",
+                        "instructions": "?",
+                        "criteria": ["low", "high"],
+                    }
+                },
+            )
+
+        answer = result["answers"]["s"]
+        self.assertAlmostEqual(1.75, answer["score"])
+        self.assertEqual({"0": "low", "1": "high"}, answer["legend"])
+        self.assertEqual({"0": 0.25, "1": 0.75}, answer["probabilities"])
+
+    def test_systemone_choice_list_probabilities_are_named(self):
+        engine = self.systemone_engine()
+        with patch(
+            "app.engine.urlopen",
+            return_value=FakeHTTPResponse(
+                {
+                    "answers": {
+                        "c": {
+                            "type": "choice",
+                            "probabilities": [0.25, 0.75],
+                        }
+                    }
+                }
+            ),
+        ):
+            result = engine.predict(
+                {"request": "x"},
+                {
+                    "c": {
+                        "type": "choice",
+                        "instructions": "?",
+                        "criteria": {"a": "", "b": ""},
+                    }
+                },
+            )
+
+        self.assertEqual(
+            {"a": 0.25, "b": 0.75}, result["answers"]["c"]["probabilities"]
+        )
+        self.assertEqual("b", result["answers"]["c"]["choice"])
+
+
+class ModelRegistryTests(unittest.TestCase):
+    def test_alias_resolution_and_default(self):
+        from app.config import ModelEndpoint
+
+        registry = ModelRegistry()
+        registry.register(
+            ModelEndpoint(
+                key="GLIDE_27B",
+                model="fastino/GLiDE-27B",
+                base_url="http://glide:8000",
+                protocol="systemone",
+                aliases=("glide", "glide-27b"),
+            ),
+            FakeSystemOneEngine(),
+        )
+        self.assertEqual("fastino/GLiDE-27B", registry.resolve("glide").model)
+        self.assertEqual("fastino/GLiDE-27B", registry.resolve("GLIDE-27B").model)
+        self.assertEqual("fastino/GLiDE-27B", registry.resolve("anything").model)
+        self.assertEqual("fastino/GLiDE-27B", registry.default.model)
+        with self.assertRaises(ModelNotFoundError):
+            registry.lookup("missing")
+
+
+class QuestionValidationTests(unittest.TestCase):
+    def test_instructions_are_optional_and_defaulted(self):
+        questions = validate_questions(
+            {"q": {"type": "noul", "criteria": {"true": "yes", "false": "no"}}}
+        )
+        self.assertTrue(questions["q"]["instructions"])
+
+    def test_invalid_type_is_rejected(self):
+        with self.assertRaises(QuestionValidationError):
+            validate_questions({"q": {"type": "box", "instructions": "?"}})
+
+    def test_too_many_score_levels_is_rejected(self):
+        with self.assertRaises(QuestionValidationError):
+            validate_questions(
+                {
+                    "q": {
+                        "type": "score",
+                        "instructions": "?",
+                        "criteria": [str(index) for index in range(11)],
+                    }
+                }
+            )
+
+
+class MultiModelSettingsTests(unittest.TestCase):
+    def test_model_endpoints_come_from_the_environment(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ENABLE_LOCAL_MODEL": "false",
+                "OPENJEV_11_ENABLED": "true",
+                "OPENJEV_11_MODEL": "openjev/OpenJev-1.1",
+                "OPENJEV_11_BASE_URL": "http://openjev11-helper:3000",
+                "OPENJEV_11_ALIASES": "openjev,o11",
+                "GLIDE_27B_ENABLED": "true",
+                "GLIDE_27B_PROTOCOL": "systemone",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+
+        endpoints = {item.key: item for item in settings.model_endpoints}
+        self.assertFalse(endpoints["JEV27"].enabled)
+        self.assertTrue(endpoints["OPENJEV_11"].enabled)
+        self.assertEqual(("openjev", "o11"), endpoints["OPENJEV_11"].aliases)
+        self.assertEqual("/v1/version", endpoints["OPENJEV_11"].health_path)
+        self.assertNotIn("KNOWLINE_31B", endpoints)
+        self.assertTrue(endpoints["GLIDE_27B"].enabled)
+        self.assertEqual("systemone", endpoints["GLIDE_27B"].protocol)
+
+    def test_active_model_selects_exactly_one_endpoint(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ENABLE_LOCAL_MODEL": "false",
+                "ACTIVE_MODEL": "openjev-1.1",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+
+        endpoint = select_active_endpoint(settings)
+        self.assertEqual("OPENJEV_11", endpoint.key)
+        self.assertEqual("openjev/OpenJev-1.1", endpoint.model)
+
+    def test_active_model_can_be_remote(self):
+        with patch.dict(
+            os.environ,
+            {"ENABLE_LOCAL_MODEL": "false", "ACTIVE_MODEL": "jev-latest"},
+            clear=True,
+        ):
+            settings = Settings.from_env()
+
+        self.assertTrue(is_remote_model(settings.active_model))
+
+    def test_active_model_disabled_by_env_is_rejected(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ENABLE_LOCAL_MODEL": "false",
+                "ACTIVE_MODEL": "KNOWLINE_26B",
+                "KNOWLINE_26B_ENABLED": "false",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+
+        with self.assertRaisesRegex(ValueError, "KNOWLINE_26B_ENABLED"):
+            select_active_endpoint(settings)
 
 
 if __name__ == "__main__":

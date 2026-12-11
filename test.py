@@ -1,45 +1,58 @@
-"""Manual client for a running router. Not part of the unit test suite."""
+"""Manual client for a running JEV System One gateway.
 
-import pprint
+Not part of the unit test suite.  Start the gateway first, then:
 
-import requests
+    python test.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.request
 
 
-BASE = "http://127.0.0.1:8200"
-KEY = None  # set this when SERVICE_API_KEY is configured
-
-# model_uid values exposed by config/policy.yaml (informational only)
-ROUTES = {"fast": "Qwen3-8B", "general": "Qwen3-32B", "reasoning": "GLM-5.3"}
-REVIEW, BLOCK = 0.60, 0.90  # starting points; recalibrate on real traffic
+BASE = os.getenv("JEV_BASE_URL", "http://127.0.0.1:8200")
+KEY = os.getenv("SERVICE_API_KEY")
+MODEL = os.getenv("DEFAULT_JEV_MODEL", "autotrust/JEV-27B")
 
 
-def decide(text, context=None, backend="local"):
-    response = requests.post(
-        f"{BASE}/v1/decision",
-        headers={"X-API-Key": KEY} if KEY else {},
-        json={"backend": backend, "state": {"request": text, "context": context or {}}},
-        timeout=120,
+def systemone(state, questions, model=MODEL):
+    payload = {"model": model, "state": state, "questions": questions}
+    request = urllib.request.Request(
+        f"{BASE}/v1/systemone",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
     )
-    response.raise_for_status()
-    return response.json()
+    if KEY:
+        request.add_header("Authorization", f"Bearer {KEY}")
+    with urllib.request.urlopen(request, timeout=300) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 
 if __name__ == "__main__":
-    result = decide("分析这个多线程 CUDA 程序为什么偶尔发生非法内存访问")
-    pprint.pprint(result)
-
-    # answers = result["answers"] or {}
-    # risk = max(
-    #     (value.get("noul", 0.0) for key, value in answers.items() if key.startswith("safety__")),
-    #     default=0.0,
-    # )
-    #
-    # if result.get("rule_matches") or risk >= BLOCK:
-    #     action, model = "block", None
-    # elif risk >= REVIEW:
-    #     action, model = "review", None
-    # else:
-    #     action = "allow"
-    #     model = ROUTES[answers["routing__target_model"]["choice"]]
-    #
-    # print(action, model, risk)
+    result = systemone(
+        "Order #4821 was delivered to the wrong address and the customer wants it re-sent today.",
+        {
+            "action": {
+                "type": "choice",
+                "instructions": "What should support do next?",
+                "criteria": {
+                    "resend": "Re-ship the order",
+                    "refund": "Refund the order",
+                    "investigate": "Open a carrier investigation",
+                },
+            },
+            "urgent": {
+                "type": "noul",
+                "instructions": "Is the request time-sensitive?",
+            },
+            "priority": {
+                "type": "score",
+                "instructions": "How urgent is this?",
+                "criteria": ["None", "Low", "Medium", "High", "Urgent", "Critical"],
+            },
+        },
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
